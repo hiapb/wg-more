@@ -772,6 +772,7 @@ enable_global_mode() {
   ensure_policy_routing_for_ports
   clear_mark_rules
 
+  # 读 udp2raw 远端端口（用于保护）
   local UDP2RAW_REMOTE_PORT="$UDP2RAW_DEFAULT_PORT"
   if [[ -f "$UDP2RAW_REMOTE_FILE" ]]; then
     local remote_str
@@ -784,6 +785,50 @@ enable_global_mode() {
   local wan_if
   wan_if=$(get_wan_if)
 
+  # 读取出口 WG 内网 IP（不带掩码）
+  local exit_ip=""
+  if [[ -f "$EXIT_WG_IP_FILE" ]]; then
+    exit_ip=$(cat "$EXIT_WG_IP_FILE" 2>/dev/null || true)
+  fi
+
+  # 开启转发
+  enable_ip_forward_global
+
+  # ======= 关键：全局模式下，把公网入站几乎全部 DNAT 到出口 B（除 SSH 22） =======
+  if [[ -n "$exit_ip" ]]; then
+    # 兜底确保能到出口 wg ip 走 wg0
+    ip route replace "${exit_ip}/32" dev "${WG_IF}" 2>/dev/null || true
+
+    # TCP/UDP：除 22 外全部 DNAT 到出口（端口保持不变）
+    iptables -t nat -C PREROUTING -i "${wan_if}" -p tcp ! --dport 22 \
+      -j DNAT --to-destination "${exit_ip}" 2>/dev/null || \
+    iptables -t nat -A PREROUTING -i "${wan_if}" -p tcp ! --dport 22 \
+      -j DNAT --to-destination "${exit_ip}"
+
+    iptables -t nat -C PREROUTING -i "${wan_if}" -p udp ! --dport 22 \
+      -j DNAT --to-destination "${exit_ip}" 2>/dev/null || \
+    iptables -t nat -A PREROUTING -i "${wan_if}" -p udp ! --dport 22 \
+      -j DNAT --to-destination "${exit_ip}"
+
+    # 放行转发
+    iptables -C FORWARD -i "${wan_if}" -o "${WG_IF}" \
+      -m conntrack --ctstate NEW,ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i "${wan_if}" -o "${WG_IF}" \
+      -m conntrack --ctstate NEW,ESTABLISHED,RELATED -j ACCEPT
+
+    iptables -C FORWARD -i "${WG_IF}" -o "${wan_if}" \
+      -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i "${WG_IF}" -o "${wan_if}" \
+      -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+    # wg0 出口 masquerade
+    iptables -t nat -C POSTROUTING -o "${WG_IF}" -j MASQUERADE 2>/dev/null || \
+      iptables -t nat -A POSTROUTING -o "${WG_IF}" -j MASQUERADE
+  else
+    echo "⚠ 未找到出口 WG 内网 IP (${EXIT_WG_IP_FILE})，全局模式将只对“本机出站/转发标记”生效，无法做“公网入站全转发到出口”。"
+  fi
+
+  # ======= mangle：保护 + 全标记走 wg =======
   # 不处理 lo
   iptables -t mangle -C OUTPUT -o lo -j RETURN 2>/dev/null || \
     iptables -t mangle -A OUTPUT -o lo -j RETURN
@@ -804,38 +849,54 @@ enable_global_mode() {
   iptables -t mangle -C OUTPUT -p tcp --dport 53 -j RETURN 2>/dev/null || \
     iptables -t mangle -A OUTPUT -p tcp --dport 53 -j RETURN
 
-  # 保护 udp2raw 通道（发往出口 udp2raw 的流量）
   iptables -t mangle -C OUTPUT -p tcp --dport "${UDP2RAW_REMOTE_PORT}" -j RETURN 2>/dev/null || \
     iptables -t mangle -A OUTPUT -p tcp --dport "${UDP2RAW_REMOTE_PORT}" -j RETURN
   iptables -t mangle -C OUTPUT -p udp --dport "${UDP2RAW_REMOTE_PORT}" -j RETURN 2>/dev/null || \
     iptables -t mangle -A OUTPUT -p udp --dport "${UDP2RAW_REMOTE_PORT}" -j RETURN
 
-  # 再加 TCPMSS（入口自己发出的 TCP）
   iptables -t mangle -C OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
     iptables -t mangle -A OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
-  # 本机出站：其余所有出站流量全部打 mark=0x1 → table100 → wg0
   iptables -t mangle -C OUTPUT -j MARK --set-mark 0x1 2>/dev/null || \
     iptables -t mangle -A OUTPUT -j MARK --set-mark 0x1
-
-  # 转发流量：从外网网卡进来的，也打 mark=0x1 → 走 wg0
   iptables -t mangle -C PREROUTING -i "${wan_if}" -j MARK --set-mark 0x1 2>/dev/null || \
     iptables -t mangle -A PREROUTING -i "${wan_if}" -j MARK --set-mark 0x1
 
   ip link set dev ${WG_IF} mtu ${WG_SAFE_MTU} 2>/dev/null || true
 
   set_mode_flag "global"
-  echo "✅ 已切到【全局模式】，本机出站 + 从 O 经 A 转发到 C 的流量都会走 wg0 → B。"
+  echo "✅ 已切到【全局模式】"
 }
+
 
 enable_split_mode() {
   echo "[*] 切换为【端口分流模式】..."
 
+  local exit_ip wan_if
+  if [[ -f "$EXIT_WG_IP_FILE" ]]; then
+    exit_ip=$(cat "$EXIT_WG_IP_FILE" 2>/dev/null || true)
+  fi
+  wan_if=$(get_wan_if)
+
+  # ======= 关键：从全局切回分流时，要把“全端口 DNAT/放行”撤掉 =======
+  if [[ -n "$exit_ip" ]]; then
+    iptables -t nat -D PREROUTING -i "${wan_if}" -p tcp ! --dport 22 \
+      -j DNAT --to-destination "${exit_ip}" 2>/dev/null || true
+    iptables -t nat -D PREROUTING -i "${wan_if}" -p udp ! --dport 22 \
+      -j DNAT --to-destination "${exit_ip}" 2>/dev/null || true
+
+    iptables -D FORWARD -i "${wan_if}" -o "${WG_IF}" \
+      -m conntrack --ctstate NEW,ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+    iptables -D FORWARD -i "${WG_IF}" -o "${wan_if}" \
+      -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+  fi
+
+  # ======= 分流：只标记端口列表 + 端口 1:1 DNAT 到出口 =======
   ensure_policy_routing_for_ports
   clear_mark_rules
   apply_port_rules_from_file
 
-  # 对当前端口列表中的每个端口，重建 A:port → B:port 的 1:1 映射
+  # 对端口列表逐个重建 A:port -> B:port
   if [[ -f "$PORT_LIST_FILE" ]]; then
     while read -r p; do
       [[ -z "$p" ]] && continue
@@ -847,8 +908,9 @@ enable_split_mode() {
   ip link set dev ${WG_IF} mtu ${WG_SAFE_MTU} 2>/dev/null || true
 
   set_mode_flag "split"
-  echo "✅ 已切回【端口分流模式】，只对列表中的端口做：A 本机/转发目标为该端口的流量 → wg0 → B，并 1:1 映射 A:port→B:port。"
+  echo "✅ 已切回【端口分流模式】"
 }
+
 
 apply_current_mode() {
   local mode
